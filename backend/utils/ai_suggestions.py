@@ -1,9 +1,11 @@
 import os
+import json
 from openai import OpenAI
 
 def get_ai_suggestions(code, language="python"):
     """
     Get AI-powered code review suggestions using OpenAI
+    Returns structured JSON with bugs, optimizations, security, and improved code
     """
     api_key = os.getenv("OPENAI_API_KEY")
     client = None
@@ -15,59 +17,86 @@ def get_ai_suggestions(code, language="python"):
         if client is None:
             raise Exception("API key not set")
         
-        # Create a language-appropriate prompt
-        system_prompt = f"You are a senior software engineer reviewing {language} code. Provide concise, practical improvements, optimizations, and identify any bugs or security issues."
+        # Create a structured prompt for better output
+        system_prompt = f"""You are a senior software engineer reviewing {language} code. 
+Analyze the code and return a JSON response with the following structure:
+{{
+  "bugs": ["list of bugs found"],
+  "security": ["list of security issues"],
+  "optimizations": ["list of optimization suggestions"],
+  "improved_code": "the improved version of the code"
+}}
+
+If no issues found in a category, return an empty array. Be specific and actionable."""
         
         response = client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Review this {language} code and provide:\n1. Bugs (if any)\n2. Security issues\n3. Optimizations\n4. Improved version\n\nCode:\n\n{code}"}
-            ]
+                {"role": "user", "content": f"Analyze this {language} code:\n\n{code}"}
+            ],
+            response_format={"type": "json_object"}
         )
         
-        return response.choices[0].message.content
+        # Parse the JSON response
+        result = json.loads(response.choices[0].message.content)
+        return result
     
     except Exception as e:
         # Fallback to basic suggestions if AI fails
-        return generate_basic_suggestions(code, language)
+        return generate_basic_suggestions_structured(code, language)
 
 
-def generate_basic_suggestions(code, language="python"):
+def generate_basic_suggestions_structured(code, language="python"):
     """
-    Generate basic rule-based suggestions as fallback
+    Generate structured rule-based suggestions as fallback
     """
-    suggestions = []
+    bugs = []
+    security = []
+    optimizations = []
     
-    # Language-agnostic checks
-    if "for" in code or "while" in code:
-        suggestions.append("• Consider loop optimization for better performance")
-    
-    if "while" in code and "true" in code.lower():
-        suggestions.append("• Check for infinite loop conditions")
-    
-    if "if" in code:
-        suggestions.append("• Review conditional logic for simplification")
-    
-    # Python-specific
+    # Bug detection
     if language.lower() == "python":
-        if "print(" in code:
-            suggestions.append("• Remove debug print statements before production")
-        
         if "== None" in code:
-            suggestions.append("• Use 'is None' instead of '== None' for Pythonic code")
+            bugs.append("Use 'is None' instead of '== None' for None comparisons")
+        if "except:" in code and "except Exception:" not in code:
+            bugs.append("Bare except clause catches all exceptions including system exits")
     
-    # JavaScript/C++/Java common patterns
-    if language.lower() in ["javascript", "java", "c++"]:
-        if "var " in code and language.lower() == "javascript":
-            suggestions.append("• Consider using 'let' or 'const' instead of 'var'")
-        
-        if "==" in code and language.lower() == "javascript":
-            suggestions.append("• Consider using '===' for strict equality in JavaScript")
+    # Security issues
+    if "eval(" in code:
+        security.append("Using eval() is dangerous - it executes arbitrary code")
+    if "exec(" in code:
+        security.append("Using exec() can lead to code injection vulnerabilities")
+    if "pickle" in code:
+        security.append("Pickle can execute arbitrary code during deserialization")
+    if "input(" in code and language.lower() == "python":
+        security.append("Validate and sanitize user input to prevent injection attacks")
+    if "password" in code.lower() and ("=" in code or ":" in code):
+        security.append("Avoid hardcoding passwords in source code")
     
-    if len(suggestions) == 0:
-        suggestions.append("• Add comments and docstrings for better code documentation")
-        suggestions.append("• Consider adding error handling")
-        suggestions.append("• Review variable naming for clarity")
+    # Optimizations
+    if "for" in code or "while" in code:
+        optimizations.append("Consider loop optimization and caching repeated calculations")
+    if "+" in code and "str" in code:
+        optimizations.append("For string concatenation in loops, use join() for better performance")
+    if language.lower() == "python":
+        if "range(len(" in code:
+            optimizations.append("Use enumerate() instead of range(len()) for more Pythonic code")
     
-    return "\n".join(suggestions)
+    if language.lower() == "javascript":
+        if "var " in code:
+            optimizations.append("Use 'let' or 'const' instead of 'var' for better scoping")
+        if "==" in code:
+            optimizations.append("Use '===' for strict equality checks in JavaScript")
+    
+    # Generate improved code suggestion
+    improved_code = None
+    if bugs or optimizations:
+        improved_code = f"# Suggested improvements:\n# - Fix identified bugs\n# - Apply security best practices\n# - Optimize performance bottlenecks\n\n{code}"
+    
+    return {
+        "bugs": bugs if bugs else ["No major bugs detected"],
+        "security": security if security else ["No obvious security issues found"],
+        "optimizations": optimizations if optimizations else ["Code looks reasonable, consider adding error handling and documentation"],
+        "improved_code": improved_code
+    }

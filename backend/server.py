@@ -1,4 +1,5 @@
 from fastapi import FastAPI, APIRouter, UploadFile, File, Form, HTTPException
+from fastapi.responses import FileResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,7 +7,7 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 import uuid
 from datetime import datetime, timezone
 
@@ -17,6 +18,7 @@ from ml.model import predict_bug
 from utils.ai_suggestions import get_ai_suggestions
 from utils.quality_score import calculate_quality_score
 from utils.file_reader import read_uploaded_file, validate_file_extension
+from utils.pdf_generator import generate_pdf_report
 
 
 ROOT_DIR = Path(__file__).parent
@@ -50,13 +52,19 @@ class CodeReviewRequest(BaseModel):
     code: str
     language: str = "python"
 
+class AIAnalysis(BaseModel):
+    bugs: List[str]
+    security: List[str]
+    optimizations: List[str]
+    improved_code: Optional[str] = None
+
 class CodeReviewResponse(BaseModel):
     quality_score: int
     complexity: int
     bugs_prediction: str
     bugs_confidence: float
     analysis: dict
-    ai_suggestions: str
+    ai_suggestions: Dict[str, Any]  # Changed to dict for structured response
     improved_code: Optional[str] = None
 
 # Add your routes to the router instead of directly to app
@@ -127,21 +135,13 @@ async def review_code(request: CodeReviewRequest):
         # Predict bugs
         prediction, probability = predict_bug(features)
         
-        # Get AI suggestions
+        # Get AI suggestions (now returns structured dict)
         ai_suggestions = get_ai_suggestions(code, language)
         
-        # Parse AI suggestions to extract improved code if present
+        # Extract improved code from AI suggestions
         improved_code = None
-        if "```" in ai_suggestions:
-            # Try to extract code block from AI response
-            parts = ai_suggestions.split("```")
-            if len(parts) >= 3:
-                improved_code = parts[1].strip()
-                # Remove language identifier if present
-                if "\n" in improved_code:
-                    lines = improved_code.split("\n")
-                    if lines[0].strip() in ["python", "javascript", "java", "cpp", "c++"]:
-                        improved_code = "\n".join(lines[1:])
+        if isinstance(ai_suggestions, dict):
+            improved_code = ai_suggestions.get("improved_code")
         
         return CodeReviewResponse(
             quality_score=score,
@@ -188,6 +188,94 @@ async def review_uploaded_file(
     except Exception as e:
         logger.error(f"Error processing uploaded file: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
+
+
+@api_router.post("/review/download-report")
+async def download_report(request: CodeReviewRequest):
+    """
+    Generate and download PDF report for code analysis
+    """
+    try:
+        # Perform analysis
+        review_result = await review_code(request)
+        
+        # Generate PDF
+        report_filename = f"code_review_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        pdf_path = generate_pdf_report(
+            analysis_data=review_result.model_dump(),
+            code=request.code,
+            language=request.language,
+            filename=report_filename
+        )
+        
+        # Return file
+        return FileResponse(
+            path=pdf_path,
+            filename=report_filename,
+            media_type="application/pdf"
+        )
+    
+    except Exception as e:
+        logger.error(f"Error generating report: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error generating report: {str(e)}")
+
+
+@api_router.post("/review/quick")
+async def quick_analysis(request: CodeReviewRequest):
+    """
+    Quick real-time analysis for auto-suggestions while typing
+    Returns lightweight analysis without full AI processing
+    """
+    try:
+        code = request.code
+        language = request.language.lower()
+        
+        # Basic validation
+        if len(code.strip()) < 10:
+            return {
+                "suggestions": ["Keep typing... minimum 10 characters required"],
+                "score": 0
+            }
+        
+        # Lightweight analysis
+        if language == "python":
+            analysis = analyze_code(code)
+            complexity = calculate_complexity(code)
+        else:
+            analysis = {
+                "num_functions": code.count("function") + code.count("def"),
+                "loops": code.count("for") + code.count("while"),
+                "conditionals": code.count("if")
+            }
+            complexity = analysis["loops"] + analysis["conditionals"] + 1
+        
+        # Quick score
+        score = calculate_quality_score(analysis, complexity)
+        
+        # Quick suggestions (rule-based only, no AI to keep it fast)
+        quick_tips = []
+        if complexity > 10:
+            quick_tips.append("⚠️ High complexity detected - consider refactoring")
+        if analysis.get("loops", 0) > 5:
+            quick_tips.append("💡 Multiple loops - check for optimization opportunities")
+        if score < 60:
+            quick_tips.append("📊 Low quality score - review code structure")
+        if not quick_tips:
+            quick_tips.append("✅ Code looks good so far!")
+        
+        return {
+            "suggestions": quick_tips,
+            "score": score,
+            "complexity": complexity
+        }
+    
+    except Exception as e:
+        logger.error(f"Error in quick analysis: {str(e)}")
+        return {
+            "suggestions": ["Continue coding..."],
+            "score": 0
+        }
+
 
 
 # Include the router in the main app
